@@ -1,0 +1,123 @@
+x-ail: &ail
+  image: ${COMPOSE_PROJECT_NAME}-ail:local
+  pull_policy: never
+  init: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  volumes:
+    - ail-data:/var/lib/ail
+  networks: [backend, default]
+
+x-redis: &redis
+  image: redis:7.4-alpine
+  user: redis
+  restart: unless-stopped
+  networks: [backend]
+  healthcheck:
+    test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+    interval: 5s
+    timeout: 3s
+    retries: 20
+
+services:
+  configure:
+    <<: *ail
+    image: ${COMPOSE_PROJECT_NAME}-config:local
+    build:
+      context: .
+      target: runtime
+    environment:
+      AIL_PORT: ${AIL_PORT:-7000}
+    networks: [backend]
+    command: python /opt/docker/configure.py
+    volumes:
+      - ail-data:/var/lib/ail
+      - kv-config:/etc/ail-kv
+
+  kvrocks:
+    image: apache/kvrocks:2.17.0
+    ulimits:
+      nofile: 16384
+    restart: unless-stopped
+    networks: [backend]
+    depends_on:
+      configure:
+        condition: service_completed_successfully
+    entrypoint: [kvrocks, -c, /etc/ail-kv/kvrocks.conf]
+    volumes:
+      - kv-config:/etc/ail-kv:ro
+      - kv-data:/var/lib/kvrocks
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 6666 ping | grep -q NOAUTH"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  cache:
+    <<: *redis
+    command: [redis-server, --save, ""]
+    tmpfs: [/data]
+
+  logs:
+    <<: *redis
+    command: [redis-server, --save, ""]
+    tmpfs: [/data]
+
+  queues:
+    <<: *redis
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - queue-data:/data
+
+  web:
+    <<: *ail
+    build: .
+    restart: unless-stopped
+    entrypoint: [python, /opt/docker/initialize.py]
+    depends_on:
+      kvrocks:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+      logs:
+        condition: service_healthy
+      queues:
+        condition: service_healthy
+    command: >-
+      gunicorn --chdir /opt/ail/var/www --bind 0.0.0.0:7000
+      --workers 1 --threads 16 --timeout 120
+      --certfile /var/lib/ail/server.crt --keyfile /var/lib/ail/server.key
+      Flask_server:app
+    ports:
+      - "127.0.0.1:${AIL_PORT:-7000}:7000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import ssl, urllib.request; urllib.request.urlopen('https://localhost:7000/login', context=ssl.create_default_context(cafile='/var/lib/ail/server.crt'))"]
+      interval: 15s
+      start_period: 60s
+      timeout: 5s
+      retries: 5
+
+  workers:
+    <<: *ail
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    command: python /opt/docker/workers.py
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "/opt/docker/workers.py", "--check"]
+      interval: 15s
+      start_period: 240s
+      timeout: 20s
+      retries: 5
+
+networks:
+  backend:
+    internal: true
+
+volumes:
+  ail-data:
+  kv-config:
+  kv-data:
+  queue-data:
